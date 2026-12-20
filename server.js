@@ -126,7 +126,7 @@ app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
 const sessions = new Map();
 const hashPw=(pw,salt)=>crypto.scryptSync(pw,salt,64).toString('hex');
-function makeUser(username,password){const salt=crypto.randomBytes(16).toString('hex');return {username:username.toLowerCase(),salt,hash:hashPw(password,salt),createdAt:new Date().toISOString()}}
+function makeUser(username,password){const salt=crypto.randomBytes(16).toString('hex');return {username:username.toLowerCase(),salt,hash:hashPw(password,salt),approved:false,createdAt:new Date().toISOString()}}
 function checkUser(u,password){try{return crypto.timingSafeEqual(Buffer.from(u.hash,'hex'),Buffer.from(hashPw(password,u.salt),'hex'))}catch{return false}}
 function requireAdmin(req, res, next) {
   const token = (req.headers.authorization || '').replace('Bearer ', '');
@@ -140,13 +140,14 @@ app.post('/api/signup', (req, res) => {
   if (password.length<8) return res.status(400).json({error:'Password must be at least 8 characters.'});
   if (username==='admin' || db.users.find(u=>u.username===username)) return res.status(409).json({error:'Username already taken.'});
   db.users.push(makeUser(username,password)); save(db);
-  const token=crypto.randomUUID(); sessions.set(token,username); res.json({token,username});
+  res.json({pending:true,username,message:'Account created. Admin must approve you before you can log in.'});
 });
 app.post('/api/login', (req, res) => {
   const username=String(req.body.username||'admin').trim().toLowerCase(), password=String(req.body.password||'');
   let ok=false;
   if (username==='admin') ok=!!ADMIN_PASSWORD && password===ADMIN_PASSWORD;
-  else { const u=db.users.find(x=>x.username===username); ok=!!u && checkUser(u,password); }
+  else { const u=db.users.find(x=>x.username===username); ok=!!u && checkUser(u,password);
+    if (ok && !u.approved) return res.status(403).json({ error: 'Waiting for admin approval.' }); }
   if (!ok) return res.status(401).json({ error: 'Wrong username or password' });
   const token = crypto.randomUUID(); sessions.set(token,username); res.json({ token, username });
 });
@@ -158,6 +159,16 @@ app.post('/api/change-password', requireAdmin, (req,res)=>{
   if(!u||!checkUser(u,current)) return res.status(401).json({error:'Current password is wrong.'});
   const nu=makeUser(u.username,next); u.salt=nu.salt; u.hash=nu.hash; save(db); res.json({ok:true});
 });
+app.get('/api/users', requireAdmin, (req,res)=>{
+  if(req.username!=='admin') return res.status(403).json({error:'Admin only'});
+  res.json({users:db.users.map(u=>({username:u.username,approved:!!u.approved,createdAt:u.createdAt}))});
+});
+app.post('/api/users/:username/approve', requireAdmin, (req,res)=>{
+  if(req.username!=='admin') return res.status(403).json({error:'Admin only'});
+  const u=db.users.find(x=>x.username===req.params.username.toLowerCase());
+  if(!u) return res.status(404).json({error:'User not found'});
+  u.approved=req.body.approved!==false; save(db); res.json({ok:true,username:u.username,approved:u.approved});
+});
 app.post('/api/logout', requireAdmin, (req,res)=>{sessions.delete((req.headers.authorization||'').replace('Bearer ',''));res.json({ok:true})});
 // Public contact-form endpoint: POST {name,email,subject,message} with header x-form-secret if FORM_SECRET set
 app.post('/api/inquiry', async (req, res) => {
@@ -167,7 +178,7 @@ app.post('/api/inquiry', async (req, res) => {
   const inquiry = await addInquiry({ fromName:name, fromEmail:email, subject, body:message, source:'contact-form' });
   res.json({ ok:true, id:inquiry.id, acknowledgment:inquiry.acknowledgment, ackSent:inquiry.ackSent });
 });
-app.get('/api/state', requireAdmin, (req, res) => res.json({ username:req.username, business:BUSINESS, phone:PHONE, emailSending:mailConfigured(), inboxWatching:imapConfigured(), rules:db.rules, inquiries:db.inquiries }));
+app.get('/api/state', requireAdmin, (req, res) => res.json({ username:req.username, isAdmin:req.username==='admin', users:req.username==='admin'?db.users.map(u=>({username:u.username,approved:!!u.approved,createdAt:u.createdAt})):[], business:BUSINESS, phone:PHONE, emailSending:mailConfigured(), inboxWatching:imapConfigured(), rules:db.rules, inquiries:db.inquiries }));
 app.put('/api/rules', requireAdmin, (req, res) => {
   if (!Array.isArray(req.body.rules)) return res.status(400).json({ error:'rules array required' });
   db.rules = req.body.rules; save(db); res.json({ ok:true });
