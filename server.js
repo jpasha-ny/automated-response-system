@@ -12,7 +12,7 @@ const BUSINESS = process.env.BUSINESS_NAME || 'Your Business';
 const PHONE = process.env.BUSINESS_PHONE || '';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const FORM_SECRET = process.env.FORM_SECRET || '';
-const DATA = path.join(__dirname, 'data', 'db.json');
+const DATA = process.env.VERCEL ? '/tmp/db.json' : path.join(__dirname, 'data', 'db.json');
 
 const starterRules = [
   {id:'price', name:'Price', keywords:['price','cost','how much','fee','charges'], reply:`Thank you for asking. The cost depends on the service and your coverage. Please share what you need and our team will confirm the estimate before you book. You can also call us at ${PHONE || '[phone]'}.`, urgent:false},
