@@ -27,14 +27,16 @@ const starterRules = [
 
 function load() {
   try { return JSON.parse(fs.readFileSync(DATA, 'utf8')); }
-  catch { return { rules: starterRules, inquiries: [], seenMessageIds: [] }; }
+  catch { return { rules: starterRules, inquiries: [], seenMessageIds: [], users: [] }; }
 }
 function save(db) {
   fs.mkdirSync(path.dirname(DATA), { recursive: true });
   fs.writeFileSync(DATA, JSON.stringify(db, null, 2));
 }
 let db = load();
-if (!db.rules || !db.rules.length) { db.rules = starterRules; save(db); }
+if (!db.rules || !db.rules.length) { db.rules = starterRules; }
+if (!db.users) db.users=[];
+try{save(db)}catch{}
 
 const mailConfigured = () => !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
 const imapConfigured = () => !!(process.env.IMAP_HOST && process.env.IMAP_USER && process.env.IMAP_PASS);
@@ -122,19 +124,41 @@ if (imapConfigured()) {
 const app = express();
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
-const sessions = new Set();
+const sessions = new Map();
+const hashPw=(pw,salt)=>crypto.scryptSync(pw,salt,64).toString('hex');
+function makeUser(username,password){const salt=crypto.randomBytes(16).toString('hex');return {username:username.toLowerCase(),salt,hash:hashPw(password,salt),createdAt:new Date().toISOString()}}
+function checkUser(u,password){try{return crypto.timingSafeEqual(Buffer.from(u.hash,'hex'),Buffer.from(hashPw(password,u.salt),'hex'))}catch{return false}}
 function requireAdmin(req, res, next) {
-  if (!ADMIN_PASSWORD) return res.status(503).json({ error: 'Set ADMIN_PASSWORD in environment first.' });
   const token = (req.headers.authorization || '').replace('Bearer ', '');
   if (!sessions.has(token)) return res.status(401).json({ error: 'Login required' });
-  next();
+  req.username=sessions.get(token); next();
 }
 app.get('/health', (req, res) => res.json({ ok:true, business:BUSINESS, emailSending:mailConfigured(), inboxWatching:imapConfigured() }));
-app.post('/api/login', (req, res) => {
-  if (!ADMIN_PASSWORD) return res.status(503).json({ error: 'Set ADMIN_PASSWORD first.' });
-  if (req.body.password !== ADMIN_PASSWORD) return res.status(401).json({ error: 'Wrong password' });
-  const token = crypto.randomUUID(); sessions.add(token); res.json({ token });
+app.post('/api/signup', (req, res) => {
+  const username=String(req.body.username||'').trim().toLowerCase(), password=String(req.body.password||'');
+  if (!/^[a-z0-9._-]{3,30}$/.test(username)) return res.status(400).json({error:'Username: 3-30 letters, numbers, . _ -'});
+  if (password.length<8) return res.status(400).json({error:'Password must be at least 8 characters.'});
+  if (username==='admin' || db.users.find(u=>u.username===username)) return res.status(409).json({error:'Username already taken.'});
+  db.users.push(makeUser(username,password)); save(db);
+  const token=crypto.randomUUID(); sessions.set(token,username); res.json({token,username});
 });
+app.post('/api/login', (req, res) => {
+  const username=String(req.body.username||'admin').trim().toLowerCase(), password=String(req.body.password||'');
+  let ok=false;
+  if (username==='admin') ok=!!ADMIN_PASSWORD && password===ADMIN_PASSWORD;
+  else { const u=db.users.find(x=>x.username===username); ok=!!u && checkUser(u,password); }
+  if (!ok) return res.status(401).json({ error: 'Wrong username or password' });
+  const token = crypto.randomUUID(); sessions.set(token,username); res.json({ token, username });
+});
+app.post('/api/change-password', requireAdmin, (req,res)=>{
+  const current=String(req.body.currentPassword||''), next=String(req.body.newPassword||'');
+  if (next.length<8) return res.status(400).json({error:'New password must be at least 8 characters.'});
+  if (req.username==='admin') return res.status(400).json({error:'Admin password is set by the owner in hosting settings. Sign up for your own username to change password here.'});
+  const u=db.users.find(x=>x.username===req.username);
+  if(!u||!checkUser(u,current)) return res.status(401).json({error:'Current password is wrong.'});
+  const nu=makeUser(u.username,next); u.salt=nu.salt; u.hash=nu.hash; save(db); res.json({ok:true});
+});
+app.post('/api/logout', requireAdmin, (req,res)=>{sessions.delete((req.headers.authorization||'').replace('Bearer ',''));res.json({ok:true})});
 // Public contact-form endpoint: POST {name,email,subject,message} with header x-form-secret if FORM_SECRET set
 app.post('/api/inquiry', async (req, res) => {
   if (FORM_SECRET && req.headers['x-form-secret'] !== FORM_SECRET) return res.status(401).json({ error: 'Bad form secret' });
@@ -143,7 +167,7 @@ app.post('/api/inquiry', async (req, res) => {
   const inquiry = await addInquiry({ fromName:name, fromEmail:email, subject, body:message, source:'contact-form' });
   res.json({ ok:true, id:inquiry.id, acknowledgment:inquiry.acknowledgment, ackSent:inquiry.ackSent });
 });
-app.get('/api/state', requireAdmin, (req, res) => res.json({ business:BUSINESS, phone:PHONE, emailSending:mailConfigured(), inboxWatching:imapConfigured(), rules:db.rules, inquiries:db.inquiries }));
+app.get('/api/state', requireAdmin, (req, res) => res.json({ username:req.username, business:BUSINESS, phone:PHONE, emailSending:mailConfigured(), inboxWatching:imapConfigured(), rules:db.rules, inquiries:db.inquiries }));
 app.put('/api/rules', requireAdmin, (req, res) => {
   if (!Array.isArray(req.body.rules)) return res.status(400).json({ error:'rules array required' });
   db.rules = req.body.rules; save(db); res.json({ ok:true });
